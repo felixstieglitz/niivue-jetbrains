@@ -7,6 +7,7 @@
 ### Changed
 
 - Updated the embedded Niivue viewer from 0.68.2 to 1.0.0-rc.368.
+- Updated the embedded dcm2niix from v1.0.20241231 to v1.0.20261029, adding JPEG 2000 and JPEG-LS compressed DICOM support.
 - **Set voxel size to 1, origin to 0** now also updates the image's spatial transform, not only the header fields.
 
 ## [0.1.3] - 2026-07-26
