@@ -23,7 +23,7 @@ window.NiivueViewer = (function () {
     'use strict';
 
     // Numeric fallbacks in case a future bundle stops exporting the enums;
-    // values verified against the bundled niivue 0.68.2.
+    // values verified against the bundled niivue 1.0.0-rc.368.
     const SLICE = (window.niivue && niivue.SLICE_TYPE) ||
         { AXIAL: 0, CORONAL: 1, SAGITTAL: 2, MULTIPLANAR: 3, RENDER: 4 };
     const DRAG = (window.niivue && niivue.DRAG_MODE) ||
@@ -227,6 +227,8 @@ window.NiivueViewer = (function () {
         // placement.
         views[index].tile.appendChild(meta);
         showMetadata();
+        loc.textContent = '';
+        nv.createOnLocationChange();
     }
 
     /**
@@ -260,53 +262,31 @@ window.NiivueViewer = (function () {
     /**
      * Crosshair/pan/3D sync across every loaded tile, like niivue-vscode's
      * syncVolumes. Rewired after every add/load/remove because broadcastTo
-     * replaces the target list wholesale. This covers mouse interaction
-     * only: niivue calls sync() from its own mouse handlers, and only for
-     * the focused canvas.
+     * replaces the target list wholesale. Covers toolbar and keyboard moves
+     * too: niivue syncs changes, in mm, whenever a tile redraws.
      */
     function wireSync() {
         views.forEach(function (v) {
             v.nv.broadcastTo(
                 views
                     .filter(function (o) { return o !== v && o.nv.volumes.length > 0; })
-                    .map(function (o) { return o.nv; })
+                    .map(function (o) { return o.nv; }),
+                // Not clipPlane (on by default): a new tile would clear it.
+                { '2d': true, '3d': true }
             );
         });
     }
 
-    /**
-     * Pushes the active tile's crosshair/pan to the others and redraws.
-     * Needed for every non-mouse move (toolbar entries, H/J/K/L): those go
-     * through moveCrosshairInVox, which niivue does not sync from. Uses
-     * doSync2d so the position travels in mm — tiles with different voxel
-     * geometry stay on the same anatomical point, which stepping each tile
-     * by one of its own voxels would not achieve.
-     */
-    function syncFromActive() {
-        views.forEach(function (v) {
-            if (v.nv !== nv && v.nv.volumes.length > 0) {
-                nv.doSync2d(v.nv);
-                v.nv.drawScene();
-            }
-        });
-    }
-
     function createNiivueInstance() {
-        const inst = new niivue.Niivue({
-            isResizeCanvas: true,
-            isHighResolutionCapable: true,
-            show3Dcrosshair: true,
-            isOrientCube: true,
+        const inst = new niivue.NiiVue({
             logLevel: 'warn',
-            multiplanarLayout: niivue.MULTIPLANAR_TYPE.GRID,
-            multiplanarForceRender: true,
-            // Disable niivue's built-in view/clip hotkeys; the toolbar owns
-            // them (see installKeyboardShortcuts). The hard-coded H/J/K/L
-            // crosshair keys aren't options, so they're additionally blocked
-            // by intercepting keydown/keyup in the capture phase.
-            viewModeHotKey: '',
-            clipPlaneHotKey: '',
-            cycleClipPlaneHotKey: '',
+            multiplanarType: niivue.MULTIPLANAR_TYPE.GRID,
+            showRender: niivue.SHOW_RENDER.ALWAYS,
+            // Keep the 0.x behavior where the 1.0 defaults differ.
+            sliceAlignment: 'image',
+            isSagittalNoseLeft: false,
+            renderDragMode: 'rotate',
+            placeholderText: '',
         });
         return inst;
     }
@@ -393,12 +373,13 @@ window.NiivueViewer = (function () {
             console.warn('[Niivue] could not clear tile synchronization:', err);
         }
         try {
-            if (typeof view.nv.cleanup === 'function') view.nv.cleanup();
+            view.nv.destroy();
         } catch (err) {
-            console.warn('[Niivue] could not clean up tile listeners:', err);
+            console.warn('[Niivue] could not destroy the tile viewer:', err);
         }
         try {
-            const ext = view.nv.gl && view.nv.gl.getExtension('WEBGL_lose_context');
+            const gl = view.canvas.getContext('webgl2');
+            const ext = gl && gl.getExtension('WEBGL_lose_context');
             if (ext) ext.loseContext();
         } catch (err) {
             console.warn('[Niivue] could not release the tile WebGL context:', err);
@@ -511,7 +492,7 @@ window.NiivueViewer = (function () {
     // View-wide operations apply to every tile, like niivue-vscode's global
     // sliceType/setting signals; per-volume menus act on the active tile only.
     function setSliceType(type) {
-        eachView(function (inst) { inst.setSliceType(type); });
+        eachView(function (inst) { inst.sliceType = type; });
     }
 
     // The five view modes cycled by "Cycle view mode" / the `v` shortcut, in
@@ -521,25 +502,25 @@ window.NiivueViewer = (function () {
     function cycleViewMode() {
         // Read niivue's actual current type, not the mirrored state, so the
         // cycle never desyncs (index -1 wraps to the first entry, Axial).
-        const i = VIEW_CYCLE.indexOf(nv.opts.sliceType);
+        const i = VIEW_CYCLE.indexOf(nv.sliceType);
         setSliceType(VIEW_CYCLE[(i + 1) % VIEW_CYCLE.length]);
     }
 
     // Default 3D render orientation, captured at init. Reset view restores it
-    // too: dragging a render tile changes renderAzimuth/renderElevation, and
+    // too: dragging a render tile changes azimuth/elevation, and
     // those persist until reset — resetting only the 2D pan (as niivue-vscode
     // does) leaves a rotated 3D view, which reads as "reset does nothing".
     let viewDefaults = null;
 
     function resetView() {
         eachView(function (inst) {
-            inst.scene.pan2Dxyzmm = [0, 0, 0, 1];
-            inst.scene.volScaleMultiplier = 1;
+            inst.pan2Dxyzmm = [0, 0, 0, 1];
+            inst.renderPan = [0, 0];
+            inst.scaleMultiplier = 1;
             if (viewDefaults) {
-                inst.scene.renderAzimuth = viewDefaults.azimuth;
-                inst.scene.renderElevation = viewDefaults.elevation;
+                inst.azimuth = viewDefaults.azimuth;
+                inst.elevation = viewDefaults.elevation;
             }
-            inst.drawScene();
         });
     }
 
@@ -551,13 +532,11 @@ window.NiivueViewer = (function () {
     }
 
     function applyTogglesTo(inst) {
-        inst.setInterpolation(!state.smooth);
-        inst.opts.isColorbar = state.colorbar;
-        inst.setRadiologicalConvention(state.radiological);
-        inst.setCrosshairWidth(state.crosshair ? 1 : 0);
-        inst.opts.show3Dcrosshair = state.crosshair;
-        inst.updateGLVolume();
-        inst.drawScene();
+        inst.volumeIsNearestInterpolation = !state.smooth;
+        inst.isColorbarVisible = state.colorbar;
+        inst.isRadiological = state.radiological;
+        inst.crosshairWidth = state.crosshair ? 2 : 0;
+        inst.is3DCrosshairVisible = state.crosshair;
     }
 
     function applyToggles() {
@@ -574,7 +553,7 @@ window.NiivueViewer = (function () {
         ];
         types.forEach(function (t) {
             addItem(panel, t[0] + '  (' + t[2] + ')', function () { setSliceType(t[1]); }, {
-                mark: nv.opts.sliceType === t[1] ? '●' : '',
+                mark: nv.sliceType === t[1] ? '●' : '',
                 disabled: !hasVolume(),
             });
         });
@@ -610,15 +589,16 @@ window.NiivueViewer = (function () {
 
     let zoomBtn = null;
 
+    function applyDragModeTo(inst) {
+        inst.secondaryDragMode = state.zoomMode ? DRAG.pan : DRAG.contrast;
+        inst.primaryDragMode = state.zoomMode ? DRAG.pan : DRAG.crosshair;
+    }
+
     function setZoomMode(on) {
         state.zoomMode = on;
         // In pan mode niivue pans on drag and zooms 2D slices on scroll
-        // (wheel-zoom keys off opts.dragMode, drag off dragModePrimary),
-        // so both are switched together.
-        eachView(function (inst) {
-            inst.opts.dragMode = on ? DRAG.pan : DRAG.contrast;
-            inst.opts.dragModePrimary = on ? DRAG.pan : DRAG.crosshair;
-        });
+        // for either mouse button, so both are switched together.
+        eachView(applyDragModeTo);
         zoomBtn.classList.toggle('active', on);
     }
 
@@ -667,7 +647,7 @@ window.NiivueViewer = (function () {
         const cmapRow = el('div', 'tb-row');
         cmapRow.appendChild(el('label', null, 'Colormap'));
         const cmap = el('select');
-        nv.colormaps().forEach(function (name) {
+        nv.colormaps.forEach(function (name) {
             cmap.appendChild(el('option', null, name));
         });
         cmapRow.appendChild(cmap);
@@ -711,11 +691,13 @@ window.NiivueViewer = (function () {
         function syncFromVolume() {
             const v = vol();
             if (!v) return;
-            cmap.value = v.colormap || 'gray';
-            min.value = v.cal_min !== undefined ? String(+v.cal_min.toPrecision(5)) : '';
-            max.value = v.cal_max !== undefined ? String(+v.cal_max.toPrecision(5)) : '';
+            // niivue lists names capitalized but keeps the caller's casing.
+            const name = v.colormap || 'gray';
+            cmap.value = name.charAt(0).toUpperCase() + name.slice(1);
+            min.value = v.calMin !== undefined ? String(+v.calMin.toPrecision(5)) : '';
+            max.value = v.calMax !== undefined ? String(+v.calMax.toPrecision(5)) : '';
             opacity.value = v.opacity !== undefined ? String(v.opacity) : '1';
-            invert.checked = !!v.colormapInvert;
+            invert.checked = !!v.isColormapInverted;
         }
 
         target.addEventListener('change', function () {
@@ -723,23 +705,21 @@ window.NiivueViewer = (function () {
             syncFromVolume();
         });
         cmap.addEventListener('change', function () {
-            vol().colormap = cmap.value;
-            nv.updateGLVolume();
+            nv.setVolume(idx, { colormap: cmap.value });
         });
         min.addEventListener('change', function () {
             const v = parseFloat(min.value);
-            if (isFinite(v)) { vol().cal_min = v; nv.updateGLVolume(); }
+            if (isFinite(v)) nv.setVolume(idx, { calMin: v });
         });
         max.addEventListener('change', function () {
             const v = parseFloat(max.value);
-            if (isFinite(v)) { vol().cal_max = v; nv.updateGLVolume(); }
+            if (isFinite(v)) nv.setVolume(idx, { calMax: v });
         });
         opacity.addEventListener('input', function () {
-            nv.setOpacity(idx, parseFloat(opacity.value));
+            nv.setVolume(idx, { opacity: parseFloat(opacity.value) });
         });
         invert.addEventListener('change', function () {
-            vol().colormapInvert = invert.checked;
-            nv.updateGLVolume();
+            nv.setVolume(idx, { isColormapInverted: invert.checked });
         });
 
         syncFromVolume();
@@ -798,12 +778,20 @@ window.NiivueViewer = (function () {
         resolvePick('pickDcmFolder', files && files.length ? files : null);
     };
 
+    // Fetch here, not in niivue: it would fetch from a blob worker, outside
+    // the origin the IDE's request handler serves.
+    async function fetchAsFile(url, name, signal) {
+        const resp = await fetch(url, { signal: signal });
+        if (!resp.ok) throw new Error('fetch failed: HTTP ' + resp.status);
+        return new File([await resp.blob()], name);
+    }
+
     async function addOverlayFromUrl(url, name, sizeMB) {
         setStatus('Loading overlay ' + name +
             (sizeMB >= 200 ? ' (' + sizeMB + ' MB, this may take a moment)...' : '...'));
         try {
-            await nv.addVolumeFromUrl({
-                url: url,
+            await nv.addVolume({
+                url: await fetchAsFile(url, name),
                 name: name,
                 colormap: OVERLAY_COLORMAP,
                 opacity: OVERLAY_OPACITY,
@@ -822,14 +810,13 @@ window.NiivueViewer = (function () {
 
     function removeLastOverlay() {
         if (!hasOverlay()) return;
-        nv.removeVolume(nv.volumes[nv.volumes.length - 1]);
-        nv.updateGLVolume();
+        return nv.removeVolume(nv.volumes.length - 1);
     }
 
     async function replaceLastOverlay() {
         const picked = await pickFile();
         if (!picked) return;
-        removeLastOverlay();
+        await removeLastOverlay();
         await addOverlayFromUrl(picked.url, picked.name, picked.sizeMB);
     }
 
@@ -847,6 +834,33 @@ window.NiivueViewer = (function () {
     /* ------------------------------------------------------------------ */
     /* Add Image menu                                                      */
     /* ------------------------------------------------------------------ */
+
+    const MM_PER_UNIT = [1, 1000, 1, 0.001]; // by NIfTI spatial code: unknown, m, mm, µm
+
+    /** Restates [inst]'s volume in the other tiles' spatial unit: niivue syncs bare numbers. */
+    async function matchSpatialUnit(inst) {
+        const hdr = inst.volumes[0].hdr;
+        const from = hdr.xyzt_units & 7;
+        const linked = views.find(function (v) { return v.nv !== inst && v.nv.volumes.length > 0; });
+        const to = linked ? linked.nv.volumes[0].hdr.xyzt_units & 7 : (MM_PER_UNIT[from] && from) || 2;
+        hdr.xyzt_units = (hdr.xyzt_units & ~7) | to;
+        // An image without a unit is only labelled, as niivue does for overlays.
+        const scale = MM_PER_UNIT[from] && from ? MM_PER_UNIT[from] / MM_PER_UNIT[to] : 1;
+        if (scale === 1) return;
+        await inst.setVolumeAffine(0, inst.getVolumeAffine(0).map(function (row, i) {
+            return i === 3 ? row : row.map(function (x) { return x * scale; });
+        }));
+    }
+
+    /** Starts [inst] at the active tile's view, or its first redraw syncs defaults to every tile. */
+    function adoptView(inst) {
+        // Not setCrosshairPos: it clamps, and the clamped point would sync back.
+        inst.crosshairPos = inst.model.mm2scene(nv.getCrosshairPos());
+        inst.pan2Dxyzmm = Array.from(nv.pan2Dxyzmm);
+        inst.scaleMultiplier = nv.scaleMultiplier;
+        inst.azimuth = nv.azimuth;
+        inst.elevation = nv.elevation;
+    }
 
     /**
      * Loads one volume into [view], replacing whatever it shows. Source is
@@ -870,25 +884,22 @@ window.NiivueViewer = (function () {
 
             setStatus('Loading ' + source.name +
                 (source.sizeMB >= 200 ? ' (' + source.sizeMB + ' MB, this may take a moment)...' : '...'));
-            let buf = source.buffer;
-            if (!buf) {
-                view.abortController = new AbortController();
-                const resp = await fetch(source.url, { signal: view.abortController.signal });
-                if (!resp.ok) throw new Error('fetch failed: HTTP ' + resp.status);
-                buf = await resp.arrayBuffer();
-            }
+            view.abortController = new AbortController();
+            const file = source.buffer
+                ? new File([source.buffer], source.name)
+                : await fetchAsFile(source.url, source.name, view.abortController.signal);
             if (view.removed) throw new Error('viewer was removed while loading');
 
-            const sliceType = nv && nv.volumes.length > 0 ? nv.opts.sliceType : null;
-            while (view.nv.volumes.length > 0) view.nv.removeVolume(view.nv.volumes[0]);
-            await view.nv.loadFromArrayBuffer(buf, source.name);
+            const sliceType = nv && nv.volumes.length > 0 ? nv.sliceType : null;
+            await view.nv.loadVolumes([{ url: file, name: source.name }]);
+            await matchSpatialUnit(view.nv);
             if (view.removed) throw new Error('viewer was removed while loading');
 
             view.nameEl.textContent = source.name;
             applyTogglesTo(view.nv);
-            view.nv.opts.dragMode = state.zoomMode ? DRAG.pan : DRAG.contrast;
-            view.nv.opts.dragModePrimary = state.zoomMode ? DRAG.pan : DRAG.crosshair;
-            if (sliceType !== null && view.nv !== nv) view.nv.setSliceType(sliceType);
+            applyDragModeTo(view.nv);
+            if (sliceType !== null && view.nv !== nv) view.nv.sliceType = sliceType;
+            if (view.nv !== nv && hasVolume()) adoptView(view.nv);
             wireSync();
             setStatus('');
         } finally {
@@ -1083,22 +1094,27 @@ window.NiivueViewer = (function () {
      * size to 1 mm and the origin to 0, like niivue-vscode's
      * "Set header to 1" entry.
      */
-    function setHeaderToIdentity() {
+    async function setHeaderToIdentity() {
         if (!hasVolume()) return;
-        nv.volumes.forEach(function (volume) {
-            const hdr = volume.hdr;
-            if (!hdr) return;
-            hdr.pixDims[1] = 1;
-            hdr.pixDims[2] = 1;
-            hdr.pixDims[3] = 1;
-            hdr.qoffset_x = 0;
-            hdr.qoffset_y = 0;
-            hdr.qoffset_z = 0;
-            if (typeof volume.calculateRAS === 'function') volume.calculateRAS();
-        });
-        nv.updateGLVolume();
-        nv.drawScene();
+        await Promise.all(nv.volumes.map(function (volume, i) {
+            // Without the loaded forms niivue keeps these voxel sizes; with
+            // them it rescales the loaded ones, wrong if they disagree with
+            // the affine.
+            volume.originalForms = undefined;
+            volume.hdr.pixDims.fill(1, 1, 4);
+            volume.hdr.qoffset_x = volume.hdr.qoffset_y = volume.hdr.qoffset_z = 0;
+            const a = nv.getVolumeAffine(i);
+            // Unit-length columns: voxel size 1, orientation kept.
+            const size = [0, 1, 2].map(function (c) {
+                return Math.hypot(a[0][c], a[1][c], a[2][c]) || 1;
+            });
+            return nv.setVolumeAffine(i, a.map(function (row, r) {
+                return r === 3 ? [0, 0, 0, 1]
+                    : [row[0] / size[0], row[1] / size[1], row[2] / size[2], 0];
+            }));
+        }));
         showMetadata();
+        nv.createOnLocationChange();
     }
 
     function renderHeaderMenu(panel) {
@@ -1113,8 +1129,6 @@ window.NiivueViewer = (function () {
 
     function moveCrosshair(x, y, z) {
         nv.moveCrosshairInVox(x, y, z);
-        nv.drawScene();
-        syncFromActive();
     }
 
     function frame4DCount() {
@@ -1124,7 +1138,7 @@ window.NiivueViewer = (function () {
 
     function stepFrame4D(delta) {
         const v = nv.volumes[0];
-        const cur = nv.getFrame4D(v.id);
+        const cur = v.frame4D || 0;
         const next = Math.min(Math.max(cur + delta, 0), v.nFrame4D - 1);
         if (next !== cur) nv.setFrame4D(v.id, next);
     }
@@ -1149,7 +1163,7 @@ window.NiivueViewer = (function () {
             addItem(panel, 'Next timepoint', function () { stepFrame4D(1); },
                 { keepOpen: true, refresh: true });
             panel.appendChild(el('div', 'tb-note',
-                'Timepoint ' + (nv.getFrame4D(nv.volumes[0].id) + 1) + ' / ' + frame4DCount()));
+                'Timepoint ' + ((nv.volumes[0].frame4D || 0) + 1) + ' / ' + frame4DCount()));
         }
     }
 
@@ -1187,22 +1201,15 @@ window.NiivueViewer = (function () {
 
     // Single-key shortcuts mirroring niivue-vscode.
     //
-    // Why we drive these ourselves instead of using niivue's built-in keys:
-    // niivue moves the crosshair once per `keydown` and relies on the browser
-    // auto-repeating keydown while a key is held (there is no internal repeat
-    // loop — verified in the 0.68.2 source). The JCEF/OSR webview does not
-    // deliver those auto-repeats, so niivue's own keys would not repeat on
-    // hold either. We therefore run a repeat timer ourselves: move on keydown,
+    // Why we drive these ourselves instead of using niivue's built-in keys
+    // (off by default): the JCEF/OSR webview does not deliver the keydown
+    // auto-repeats they need to repeat on hold. We therefore run a repeat timer ourselves: move on keydown,
     // keep moving on an interval, stop on keyup — hold-to-move works regardless
     // of whether the host sends auto-repeats. Ignoring `e.repeat` keeps the
     // rate ours even if some hosts do send them.
     //
-    // niivue also binds these keys on its canvas (view cycle V, clip C/P, and
-    // hard-coded H/J/K/L), so we intercept in the capture phase and
-    // stopPropagation before the event reaches the canvas — otherwise both
-    // fire and, with niivue's 50 ms debounce, a press jumps two views or
-    // stalls. The configurable hotkeys are additionally blanked in the
-    // constructor.
+    // We intercept in the capture phase and stopPropagation so niivue's own
+    // window listener never sees these keys.
     //
     // In the plugin these fire only while the viewer webview has focus, so they
     // don't collide with the IDE keymap (bare letters aren't global IDE
@@ -1289,8 +1296,7 @@ window.NiivueViewer = (function () {
         }, true);
 
         // Releasing the held key (or Shift, which ends a Shift+U/D hold) stops
-        // the repeat. Also swallow the keyup so niivue's keyUpListener never
-        // re-fires our keys.
+        // the repeat.
         window.addEventListener('keyup', function (e) {
             const key = e.key.toLowerCase();
             if (heldKey && (key === heldKey || e.key === 'Shift')) stopHold();
@@ -1322,19 +1328,27 @@ window.NiivueViewer = (function () {
     // Crosshair readout (bottom left): mm coordinates and voxel intensity,
     // formatted like the niivue-vscode footer. Niivue's own `string` is only
     // the fallback since it appends the 4D frame index even for 3D volumes.
-    // Installed per tile; whichever tile the pointer is over writes last.
+    // Installed per tile; synced tiles emit too, so only the active one writes.
     function installLocationReadoutFor(inst) {
-        inst.onLocationChange = function (data) {
+        inst.addEventListener('locationChange', function (evt) {
+            if (inst !== nv) return;
+            const data = evt.detail;
             if (!data) { loc.textContent = ''; return; }
             if (data.mm && data.values && data.values.length) {
-                const p = function (n) { return String(Math.round(n * 10) / 10); };
+                const perUnit = data.unit === 'm' ? 10000 : 10; // 0.1 mm steps in meters
+                const p = function (n) { return String(Math.round(n * perUnit) / perUnit); };
                 const v = data.values[0].value;
-                loc.textContent = p(data.mm[0]) + ' x ' + p(data.mm[1]) + ' x ' + p(data.mm[2]) + ' mm'
-                    + (v !== undefined && isFinite(v) ? ' : ' + String(+v.toFixed(4)) : '');
+                // niivue reads 0 outside the image; do not show it as measured.
+                const dims = inst.volumes[0].dimsRAS;
+                const inside = data.values[0].vox.every(function (x, i) {
+                    return x >= 0 && x < dims[i + 1];
+                });
+                loc.textContent = p(data.mm[0]) + ' x ' + p(data.mm[1]) + ' x ' + p(data.mm[2]) + ' ' + data.unit
+                    + (inside && v !== undefined && isFinite(v) ? ' : ' + String(+v.toFixed(4)) : '');
             } else {
                 loc.textContent = data.string ? data.string.trim() : '';
             }
-        };
+        });
     }
 
     /* ------------------------------------------------------------------ */
@@ -1497,8 +1511,8 @@ window.NiivueViewer = (function () {
         setActive(0);
 
         viewDefaults = {
-            azimuth: first.nv.scene.renderAzimuth,
-            elevation: first.nv.scene.renderElevation,
+            azimuth: first.nv.azimuth,
+            elevation: first.nv.elevation,
         };
 
         installWheelBridge();
