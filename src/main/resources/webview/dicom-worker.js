@@ -35,6 +35,8 @@ async function convert(items) {
     const module = await createDcm2niix({
         print: function () {},
         printErr: function () {},
+        // The glue asks for the npm package's file name, dcm2niix.jpeg.wasm.
+        locateFile: function () { return new URL('dcm2niix.wasm', import.meta.url).href; },
     });
     module.FS.mkdir('/input');
     module.FS.mkdir('/output');

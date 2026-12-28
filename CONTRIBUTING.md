@@ -88,11 +88,11 @@ smoothly.
 
 The viewer library ships inside the plugin (no network access at runtime):
 
-1. Take `dist/niivue.umd.js` from the desired
-   [niivue release](https://github.com/niivue/niivue/releases) (npm package `@niivue/niivue`).
-2. Replace `src/main/resources/webview/niivue.umd.js`.
+1. Unpack the desired npm release: `npm pack @niivue/niivue@<version> && tar xzf niivue-*.tgz`.
+2. Niivue 1.0 ships only ES modules, so bundle its WebGL2 build as a classic script:
+   `npx esbuild package/dist/standalone/niivue.webgl2.js --bundle --minify --format=iife --global-name=niivue --outfile=src/main/resources/webview/niivue.umd.js`
 3. Update `src/main/resources/webview/NIIVUE_VERSION` to the new version number.
-4. If Niivue's license text changed, refresh `NIIVUE_LICENSE.txt` as well.
+4. If `LICENSE` or `LICENSE.fsleyes-plugin-mrs` changed, refresh `NIIVUE_LICENSE.txt` (both, concatenated).
 5. Smoke-test in `runIde`: open a volume, scroll all four tiles, resize the
    window, and exercise the toolbar (switch views, add an overlay, open the
    header) — a Niivue update can change the API the toolbar calls. The
